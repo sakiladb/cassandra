@@ -83,9 +83,9 @@ first.
 
 ## Differences from other sakila variants
 
-- **No views.** A Cassandra view reads one table, and all seven Sakila views join several. The
-  usual Cassandra approach is a denormalized table for each query, but the image leaves those out, so
-  that it has the same 16 tables as the rest of the family.
+- **No views.** A Cassandra view reads one table, and all seven Sakila views join several. A Cassandra
+  app would store each join's result in its own table and update it on every write. The image doesn't
+  include such tables, because nothing would keep them in step with the base tables.
 - **No foreign keys, defaults or `NOT NULL`.** Cassandra has none of them.
 - **Column order.** Cassandra lists the primary key first, then the other columns by name.
 - **`film.special_features` is a `set<text>`**, as it is in MySQL.

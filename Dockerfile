@@ -1,7 +1,7 @@
 # Apache Cassandra with the Sakila sample database baked in.
 
-# The Cassandra release series to build, such as 5.0 or 4.1.
-ARG CASSANDRA_VERSION=5.0
+# The Cassandra major version to build: 5 or 4.
+ARG CASSANDRA_VERSION=5
 
 # Load the data on the build machine's own architecture, because the JVM is slow and
 # unreliable under emulation. Cassandra's data files are the same on every architecture.

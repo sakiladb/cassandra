@@ -91,17 +91,18 @@ first.
 
 ## Available versions
 
-| Cassandra | Docker Hub                                                                                                                     | Architecture     |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
-| 5.0       | [`sakiladb/cassandra:5.0`](https://hub.docker.com/r/sakiladb/cassandra), [`:latest`](https://hub.docker.com/r/sakiladb/cassandra) | `amd64`, `arm64` |
-| 4.1       | [`sakiladb/cassandra:4.1`](https://hub.docker.com/r/sakiladb/cassandra)                                                        | `amd64`, `arm64` |
+| Tag            | Cassandra | Architecture     |
+| -------------- | --------- | ---------------- |
+| `5`, `latest`  | 5.0       | `amd64`, `arm64` |
+| `4`            | 4.1       | `amd64`, `arm64` |
 
-Each image has the newest patch release of its series at the time that it was built.
+Each tag has the newest Cassandra release of that major version at the time that it was built, so `5`
+will move to 5.1 if there is one.
 
 ## Building
 
 ```shell
-docker build --build-arg CASSANDRA_VERSION=5.0 -t sakiladb/cassandra:5.0 .
+docker build --build-arg CASSANDRA_VERSION=5 -t sakiladb/cassandra:5 .
 ```
 
 The build loads [`data/`](data) into the tables of [`schema.cql`](schema.cql), restarts Cassandra on
@@ -110,9 +111,9 @@ the result, and fails unless every table has the number of rows in [`counts.txt`
 
 ## Releasing a new version
 
-Releases are tag-driven, and there are no per-version branches. Pushing a tag `vMAJOR.MINOR.N` builds
-and publishes that Cassandra series, where `N` counts sakiladb's own revisions: `v4.1.2` publishes
-`:4.1`. To add a new newest series, first bump `LATEST_VERSION` in
+Releases are tag-driven, and there are no per-version branches. Pushing a tag `vMAJOR.x.y` builds
+and publishes that Cassandra major version, where `x.y` counts sakiladb's own revisions: `v4.0.2`
+publishes `:4`. To add a new newest version, first bump `LATEST_VERSION` in
 [`docker-publish.yml`](.github/workflows/docker-publish.yml), which decides the `latest` tag.
 
 ## License

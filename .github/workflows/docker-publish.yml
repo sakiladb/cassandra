@@ -5,7 +5,7 @@ on:
     branches: [ "master" ]
     # Numeric semver only - rejects typo'd tags like 'vfoo.bar.baz' which would
     # otherwise trigger a release build that emits no tags. The Cassandra version
-    # to build is derived from the tag, e.g. v5.0.3 builds Cassandra 5.0 (see the
+    # to build is derived from the tag, e.g. v5.0.3 builds Cassandra 5 (see the
     # "Determine Cassandra version" step).
     tags: [ 'v[0-9]+.[0-9]+.[0-9]+' ]
     # Skip the build for changes that can't affect the built image. paths-ignore
@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       cassandra_version:
-        description: "Cassandra version to build (e.g. 4.1). Smoke test, no publish."
+        description: "Cassandra version to build (e.g. 4). Smoke test, no publish."
         required: false
         default: ""
 
@@ -54,7 +54,7 @@ env:
   # releasing a new newest version. For the `latest` decision a release reads
   # this value from the default branch at run time, not from the tagged commit
   # (see the "Determine Cassandra version" step).
-  LATEST_VERSION: "5.0"
+  LATEST_VERSION: "5"
 
 
 # Third-party actions are SHA-pinned (with version comment) to defend
@@ -85,15 +85,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # Determine which Cassandra release series to build. It's both the published
-      # Docker tag and the `cassandra:<version>` base image:
-      #   - tag push (v4.1.2)         -> the tag's major.minor (4.1)
+      # Determine which Cassandra major version to build. It's both the published
+      # Docker tag and the `cassandra:<version>` base image, which tracks the newest
+      # release of that major (4 -> 4.1, 5 -> 5.0):
+      #   - tag push (v4.0.2)         -> the tag's major (4)
       #   - manual run with an input  -> that input
       #   - branch push / PR          -> LATEST_VERSION (build the newest)
       # A release (IS_RELEASE) always takes the version from its tag, so the git
       # tag is the single source of truth for a release's version. The manual
-      # input only applies to build-only runs. The tag's patch number counts
-      # sakiladb's own revisions, not Cassandra's.
+      # input only applies to build-only runs. The tag's minor and patch numbers
+      # count sakiladb's own revisions, not Cassandra's.
       #
       # `latest` goes to a release only if its label equals LATEST_VERSION *as
       # currently set on the default branch*. Reading it from the tagged commit
@@ -112,14 +113,14 @@ jobs:
           if [ "$IS_RELEASE" != "true" ] && [ -n "$INPUT_VERSION" ]; then
             label="$INPUT_VERSION"
           elif [ "$REF_TYPE" = "tag" ]; then
-            ver="${REF_NAME#v}"          # v4.1.2 -> 4.1.2
-            label="${ver%.*}"            # 4.1.2  -> 4.1
+            ver="${REF_NAME#v}"          # v4.0.2 -> 4.0.2
+            label="${ver%%.*}"           # 4.0.2  -> 4
           else
             label="$LATEST_VERSION"
           fi
-          # Validate: N.N (guards the cassandra:<version> base image ref and the
+          # Validate: a bare major (guards the cassandra:<version> base image ref and the
           # published tag against bad input / injection).
-          if ! [[ "$label" =~ ^[0-9]+\.[0-9]+$ ]]; then
+          if ! [[ "$label" =~ ^[0-9]+$ ]]; then
             echo "::error::invalid Cassandra version: '$label'"
             exit 1
           fi
@@ -128,7 +129,7 @@ jobs:
             # `|| true`: a failed fetch falls through to the explicit error below.
             current_latest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/docker-publish.yml?ref=${DEFAULT_BRANCH}" \
               -H "Accept: application/vnd.github.raw" \
-              | sed -n 's/^  LATEST_VERSION: *"\([0-9][0-9]*\.[0-9][0-9]*\)".*$/\1/p' || true)"
+              | sed -n 's/^  LATEST_VERSION: *"\([0-9][0-9]*\)".*$/\1/p' || true)"
             if [ -z "$current_latest" ]; then
               echo "::error::could not read LATEST_VERSION from ${DEFAULT_BRANCH}"
               exit 1

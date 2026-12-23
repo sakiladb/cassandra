@@ -1,0 +1,394 @@
+name: Docker
+
+on:
+  push:
+    branches: [ "main" ]
+    # Numeric semver only - rejects typo'd tags like 'vfoo.bar.baz' which would
+    # otherwise trigger a release build that emits no tags. The Cassandra version
+    # to build is derived from the tag, e.g. v5.0.3 builds Cassandra 5.0 (see the
+    # "Determine Cassandra version" step).
+    tags: [ 'v[0-9]+.[0-9]+.[0-9]+' ]
+    # Skip the build for changes that can't affect the built image. paths-ignore
+    # is OR'd, so a commit touching only these files is skipped; a commit that
+    # also touches a build-relevant file still runs.
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+      - 'LICENSE'
+  pull_request:
+    branches: [ "main" ]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+      - 'LICENSE'
+  # Manual build of an arbitrary version (smoke test only, never publishes,
+  # even when run against a tag ref: see IS_RELEASE).
+  workflow_dispatch:
+    inputs:
+      cassandra_version:
+        description: "Cassandra version to build (e.g. 4.1). Smoke test, no publish."
+        required: false
+        default: ""
+
+# Cancel superseded in-progress runs on the same branch/PR; never cancel an
+# in-flight tag (release) run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY_DOCKERHUB: docker.io
+  REGISTRY_GHCR: ghcr.io
+  # github.repository as <account>/<repo>
+  IMAGE_NAME: ${{ github.repository }}
+  # The single release predicate: true only for a *push* of a release tag.
+  # Everything that publishes (registry login, image push, `latest`, signing,
+  # attestations, README sync) is gated on it. Requiring the push event matters:
+  # workflow_dispatch can be run against a tag ref, and with a `cassandra_version`
+  # input that would otherwise publish a different Cassandra under the tag's name.
+  # Manual runs, branch pushes and PRs (incl. Dependabot/fork PRs with no
+  # registry secrets) are always build-only.
+  IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+  # The newest Cassandra version label: the single source of truth for which release
+  # gets the `latest` tag, and what branch pushes / PRs build. Bump this when
+  # releasing a new newest version. For the `latest` decision a release reads
+  # this value from the default branch at run time, not from the tagged commit
+  # (see the "Determine Cassandra version" step).
+  LATEST_VERSION: "5.0"
+
+
+# Third-party actions are SHA-pinned (with version comment) to defend
+# against tag-move attacks on a compromised action repo. GitHub-owned
+# actions/* are pinned by major - they're considered trusted. Dependabot
+# (.github/dependabot.yml) bumps the pins (SHA + comment) automatically.
+jobs:
+  build:
+
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      # This is used to complete the identity challenge
+      # with sigstore/fulcio when running outside of PRs.
+      id-token: write
+      # Lets the attest-build-provenance / attest steps write attestations.
+      attestations: write
+    # Handed to the `release` job, which creates the GitHub Release.
+    outputs:
+      is_release: ${{ env.IS_RELEASE }}
+      is_latest: ${{ steps.casver.outputs.is_latest }}
+      db_version: ${{ steps.casver.outputs.label }}
+      tags: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.build-and-push.outputs.digest }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Determine which Cassandra release series to build. It's both the published
+      # Docker tag and the `cassandra:<version>` base image:
+      #   - tag push (v4.1.2)         -> the tag's major.minor (4.1)
+      #   - manual run with an input  -> that input
+      #   - branch push / PR          -> LATEST_VERSION (build the newest)
+      # A release (IS_RELEASE) always takes the version from its tag, so the git
+      # tag is the single source of truth for a release's version. The manual
+      # input only applies to build-only runs. The tag's patch number counts
+      # sakiladb's own revisions, not Cassandra's.
+      #
+      # `latest` goes to a release only if its label equals LATEST_VERSION *as
+      # currently set on the default branch*. Reading it from the tagged commit
+      # would let a re-run of an older release (whose workflow still names itself
+      # as newest) move `latest` backwards. Fails closed if it can't be read.
+      - name: Determine Cassandra version
+        id: casver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.cassandra_version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_RELEASE" != "true" ] && [ -n "$INPUT_VERSION" ]; then
+            label="$INPUT_VERSION"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            ver="${REF_NAME#v}"          # v4.1.2 -> 4.1.2
+            label="${ver%.*}"            # 4.1.2  -> 4.1
+          else
+            label="$LATEST_VERSION"
+          fi
+          # Validate: N.N (guards the cassandra:<version> base image ref and the
+          # published tag against bad input / injection).
+          if ! [[ "$label" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::invalid Cassandra version: '$label'"
+            exit 1
+          fi
+          is_latest=false
+          if [ "$IS_RELEASE" = "true" ]; then
+            # `|| true`: a failed fetch falls through to the explicit error below.
+            current_latest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/docker-publish.yml?ref=${DEFAULT_BRANCH}" \
+              -H "Accept: application/vnd.github.raw" \
+              | sed -n 's/^  LATEST_VERSION: *"\([0-9][0-9]*\.[0-9][0-9]*\)".*$/\1/p' || true)"
+            if [ -z "$current_latest" ]; then
+              echo "::error::could not read LATEST_VERSION from ${DEFAULT_BRANCH}"
+              exit 1
+            fi
+            echo "Newest Cassandra version per ${DEFAULT_BRANCH}: ${current_latest}"
+            if [ "$label" = "$current_latest" ]; then is_latest=true; fi
+          fi
+          {
+            echo "label=${label}"
+            echo "is_latest=${is_latest}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building Cassandra version: ${label} (release: ${IS_RELEASE}, latest: ${is_latest})"
+
+      # Install the cosign tool (releases only)
+      # https://github.com/sigstore/cosign-installer
+      # Pinned to v3 (cosign v2.x) so we get the current Sigstore TUF root.
+      - name: Install cosign
+        if: ${{ env.IS_RELEASE == 'true' }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
+
+      - name: Setup Docker buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+        with:
+          platforms: linux/amd64,linux/arm64
+
+      # Login against Docker Hub
+      # https://github.com/docker/login-action
+      - name: Log into Docker Hub
+        if: ${{ env.IS_RELEASE == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY_DOCKERHUB }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # Login against GitHub Container Registry
+      - name: Log into GHCR
+        if: ${{ env.IS_RELEASE == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY_GHCR }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Extract metadata (tags, labels) for Docker
+      # https://github.com/docker/metadata-action
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: |
+            ${{ env.REGISTRY_DOCKERHUB }}/${{ env.IMAGE_NAME }}
+            ${{ env.REGISTRY_GHCR }}/${{ env.IMAGE_NAME }}
+          # Never auto-assign `latest`: it's emitted below for the newest version only.
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=raw,value=${{ steps.casver.outputs.label }},enable=${{ github.ref_type == 'tag' }}
+            type=raw,value=latest,enable=${{ steps.casver.outputs.is_latest == 'true' }}
+      # Build and push Docker image with Buildx (push on releases only)
+      # https://github.com/docker/build-push-action
+      - name: Build and push Docker image
+        id: build-and-push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          build-args: |
+            CASSANDRA_VERSION=${{ steps.casver.outputs.label }}
+          push: ${{ env.IS_RELEASE == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+
+      # Sign the resulting Docker image digest (releases only).
+      # https://github.com/sigstore/cosign
+      - name: Sign the published Docker image
+        if: ${{ env.IS_RELEASE == 'true' }}
+        # cosign v2 keyless signing uses the GHA OIDC token automatically
+        # (no COSIGN_EXPERIMENTAL needed). --yes skips v2's interactive
+        # confirmation prompt, which would otherwise hang in CI.
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: echo "$TAGS" | xargs -I {} cosign sign --yes {}@"$DIGEST"
+
+      # SLSA build provenance, attached to the pushed image as an OCI referrer.
+      # The digest is identical across registries (same manifest content), so
+      # the two steps differ only in subject-name. Attests an already-pushed
+      # digest, so it's independent of buildx's in-build provenance. Also
+      # recorded in this repo's GitHub attestation store.
+      - name: Attest provenance (Docker Hub)
+        if: ${{ env.IS_RELEASE == 'true' }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY_DOCKERHUB }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build-and-push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest provenance (GHCR)
+        if: ${{ env.IS_RELEASE == 'true' }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY_GHCR }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build-and-push.outputs.digest }}
+          push-to-registry: true
+
+      # Software Bill of Materials: scan the pushed image and attest the SPDX
+      # SBOM to each registry as an OCI referrer, mirroring the provenance steps.
+      # anchore/sbom-action (syft) scans the linux/amd64 image (the runner's
+      # arch); both arches carry the same packages, so one SBOM is attested
+      # against the multi-arch index digest.
+      - name: Generate SBOM
+        if: ${{ env.IS_RELEASE == 'true' }}
+        # Strip per-file metadata from the SBOM. Syft's default file cataloging
+        # records digests/metadata for every file in the image; on larger images
+        # that pushes the SPDX past actions/attest's 16 MiB predicate limit. This
+        # keeps the component (package) inventory, which is what vuln scanners
+        # consume, and drops the heavy per-file data. (Not strictly file-free:
+        # lightweight package-owned file refs remain, but the size is tiny.)
+        env:
+          SYFT_FILE_METADATA_SELECTION: none
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          image: ${{ env.REGISTRY_DOCKERHUB }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+
+      # Uses the unified actions/attest (actions/attest-sbom is deprecated). The
+      # SPDX document is the predicate; predicate-type is the SPDX in-toto type.
+      - name: Attest SBOM (Docker Hub)
+        if: ${{ env.IS_RELEASE == 'true' }}
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.REGISTRY_DOCKERHUB }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build-and-push.outputs.digest }}
+          predicate-type: https://spdx.dev/Document
+          predicate-path: sbom.spdx.json
+          push-to-registry: true
+
+      - name: Attest SBOM (GHCR)
+        if: ${{ env.IS_RELEASE == 'true' }}
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.REGISTRY_GHCR }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build-and-push.outputs.digest }}
+          predicate-type: https://spdx.dev/Document
+          predicate-path: sbom.spdx.json
+          push-to-registry: true
+
+      # Independently verify what we just pushed. A green attest step means
+      # "uploaded", not "verifiable" (the deprecated actions/attest-sbom once
+      # uploaded a bundle that didn't verify over OCI), so gate the release on
+      # real verification. GitHub's attestation store is written synchronously
+      # and is the hard gate; the registry referrer (what Docker Scout reads) can
+      # lag a moment after push, so it's retried before failing.
+      - name: Verify attestations
+        if: ${{ env.IS_RELEASE == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          SPDX=https://spdx.dev/Document
+          # Retry wrapper for registry-referrer reads (eventual-consistency lag).
+          retry() { local n=0; until "$@"; do n=$((n+1)); [ "$n" -ge 5 ] && return 1; echo "not ready (attempt $n), retrying..."; sleep 6; done; }
+          for reg in "$REGISTRY_DOCKERHUB" "$REGISTRY_GHCR"; do
+            ref="oci://$reg/${IMAGE_NAME}@${DIGEST}"
+            echo "::group::verify $ref"
+            gh attestation verify "$ref" --repo "$IMAGE_NAME"                                            # provenance (store)
+            gh attestation verify "$ref" --repo "$IMAGE_NAME" --predicate-type "$SPDX"                   # sbom (store)
+            retry gh attestation verify "$ref" --repo "$IMAGE_NAME" --bundle-from-oci                    # provenance (referrer)
+            retry gh attestation verify "$ref" --repo "$IMAGE_NAME" --bundle-from-oci --predicate-type "$SPDX"  # sbom (referrer)
+            echo "::endgroup::"
+          done
+          echo "All attestations verified (provenance + SBOM, store + referrer) on both registries."
+
+      # Sync this repo's README to the Docker Hub repository's full description
+      # on release (cosmetic; the image is already published above). The curated
+      # short description is left untouched (no short-description input).
+      # continue-on-error: a description-API failure (e.g. DOCKER_PASSWORD is a
+      # PAT lacking description-write scope) must never fail a release that has
+      # already pushed the image; check the first release's logs to confirm sync.
+      # README changes on main between releases are synced by
+      # dockerhub-description.yml.
+      - name: Sync README to Docker Hub description
+        if: ${{ env.IS_RELEASE == 'true' }}
+        continue-on-error: true
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa  # v5.0.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+          repository: ${{ github.repository }}
+
+  # Create (or, on a re-run, update) the GitHub Release for the tag just
+  # published. A separate job so that only it holds `contents: write`, and so
+  # that a failure here turns the run red without stopping or undoing the image
+  # publish (the build job has already finished). Runs only on a release, and
+  # only after the build job succeeded.
+  #
+  # The "Latest" badge follows the image's `latest` tag: is_latest from the
+  # "Determine Cassandra version" step. Every other release passes --latest=false,
+  # so a release of an older version can't take "Latest" from the newest.
+  release:
+    needs: build
+    if: ${{ needs.build.outputs.is_release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IS_LATEST: ${{ needs.build.outputs.is_latest }}
+          DB_VERSION: ${{ needs.build.outputs.db_version }}
+          TAGS: ${{ needs.build.outputs.tags }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DIGEST" ] || [ -z "$TAGS" ] || [ -z "$DB_VERSION" ]; then
+            echo "::error::missing build output (digest='$DIGEST', db_version='$DB_VERSION', tags='$TAGS')"
+            exit 1
+          fi
+          if [ "$IS_LATEST" = "true" ]; then latest=true; else latest=false; fi
+
+          title="${TAG} (Cassandra ${DB_VERSION})"
+          {
+            echo "Sakila sample database on [Apache Cassandra](https://cassandra.apache.org) ${DB_VERSION}."
+            echo
+            echo "Published image tags:"
+            echo
+            # shellcheck disable=SC2016  # literal backticks: Markdown code
+            echo "$TAGS" | sed '/^$/d; s/.*/- `&`/'
+            echo
+            echo "Image digest: \`${DIGEST}\`"
+            echo
+            echo "The image is signed with cosign and carries SLSA build provenance and an SPDX SBOM attestation."
+          } > notes.md
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Re-run: the rebuild may have a new digest, so refresh the body.
+            # gh release edit has no --generate-notes; call the same API.
+            echo "Release $TAG exists; updating it."
+            {
+              echo
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+                -f tag_name="$TAG" --jq .body
+            } >> notes.md
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$title" --notes-file notes.md --latest="$latest"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$title" --notes-file notes.md --generate-notes --latest="$latest"
+          fi
+          echo "GitHub Release ${TAG}: latest=${latest}"

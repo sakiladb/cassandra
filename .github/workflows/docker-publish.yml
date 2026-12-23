@@ -2,7 +2,7 @@ name: Docker
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "master" ]
     # Numeric semver only - rejects typo'd tags like 'vfoo.bar.baz' which would
     # otherwise trigger a release build that emits no tags. The Cassandra version
     # to build is derived from the tag, e.g. v5.0.3 builds Cassandra 5.0 (see the
@@ -16,7 +16,7 @@ on:
       - '.gitignore'
       - 'LICENSE'
   pull_request:
-    branches: [ "main" ]
+    branches: [ "master" ]
     paths-ignore:
       - '**.md'
       - '.gitignore'
@@ -144,7 +144,7 @@ jobs:
 
       # Install the cosign tool (releases only)
       # https://github.com/sigstore/cosign-installer
-      # Pinned to v3 (cosign v2.x) so we get the current Sigstore TUF root.
+      # The v4 installer installs cosign v3 by default.
       - name: Install cosign
         if: ${{ env.IS_RELEASE == 'true' }}
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
@@ -214,8 +214,8 @@ jobs:
       # https://github.com/sigstore/cosign
       - name: Sign the published Docker image
         if: ${{ env.IS_RELEASE == 'true' }}
-        # cosign v2 keyless signing uses the GHA OIDC token automatically
-        # (no COSIGN_EXPERIMENTAL needed). --yes skips v2's interactive
+        # cosign keyless signing uses the GHA OIDC token automatically
+        # (no COSIGN_EXPERIMENTAL needed). --yes skips the interactive
         # confirmation prompt, which would otherwise hang in CI.
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
@@ -319,7 +319,7 @@ jobs:
       # continue-on-error: a description-API failure (e.g. DOCKER_PASSWORD is a
       # PAT lacking description-write scope) must never fail a release that has
       # already pushed the image; check the first release's logs to confirm sync.
-      # README changes on main between releases are synced by
+      # README changes on master between releases are synced by
       # dockerhub-description.yml.
       - name: Sync README to Docker Hub description
         if: ${{ env.IS_RELEASE == 'true' }}
@@ -329,6 +329,8 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
           repository: ${{ github.repository }}
+          # The README's relative links don't work on Docker Hub, so make them absolute.
+          enable-url-completion: true
 
   # Create (or, on a re-run, update) the GitHub Release for the tag just
   # published. A separate job so that only it holds `contents: write`, and so

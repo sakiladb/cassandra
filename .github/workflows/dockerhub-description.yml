@@ -1,14 +1,14 @@
 name: Docker Hub description
 
 # Sync README.md to the Docker Hub repository's full description whenever it
-# changes on main. The Docker workflow also syncs it, but only on a release
+# changes on master. The Docker workflow also syncs it, but only on a release
 # (and skips docs-only pushes), so without this a README fix would not reach
 # Docker Hub until the next release tag.
 #
 # Publishes only the description: no image is built, pushed or retagged.
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "master" ]
     paths:
       - 'README.md'
       - '.github/workflows/dockerhub-description.yml'
@@ -46,3 +46,5 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
           repository: ${{ github.repository }}
+          # The README's relative links don't work on Docker Hub, so make them absolute.
+          enable-url-completion: true

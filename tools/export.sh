@@ -7,14 +7,22 @@
 set -euo pipefail
 
 db=${1:?usage: tools/export.sh path/to/sakila.db}
+[ -f "$db" ] || { echo "no such file: $db" >&2; exit 1; }
+# Make the path absolute, because it is relative to the caller's directory.
+db="$(cd "$(dirname "$db")" && pwd)/$(basename "$db")"
 cd "$(dirname "$0")/.."
+
+# Write each table here first, so that a failed query leaves data/ as it was.
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
 
 export_table() {
     local tbl=$1 cols=$2 select=${3:-$2}
     {
         echo "${cols//, /,}"
-        sqlite3 -csv -nullvalue '<null>' "$db" "SELECT $select FROM $tbl ORDER BY 1, 2"
-    } > "data/$tbl.csv"
+        sqlite3 -csv -newline $'\n' -nullvalue '<null>' "$db" "SELECT $select FROM $tbl ORDER BY 1, 2"
+    } > "$tmp"
+    cat "$tmp" > "data/$tbl.csv"
     printf '%-14s %s\n' "$tbl" "$(sqlite3 "$db" "SELECT count(*) FROM $tbl")"
 }
 

@@ -50,8 +50,8 @@ env:
   # registry secrets) are always build-only.
   IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
   # The newest Cassandra version label: the single source of truth for which release
-  # gets the `latest` tag, and what branch pushes / PRs build. Bump this when
-  # releasing a new newest version. For the `latest` decision a release reads
+  # gets the `latest` tag. Bump this when releasing a new newest version, and add
+  # the version to the build job's matrix. For the `latest` decision a release reads
   # this value from the default branch at run time, not from the tagged commit
   # (see the "Determine Cassandra version" step).
   LATEST_VERSION: "5"
@@ -63,7 +63,15 @@ env:
 # (.github/dependabot.yml) bumps the pins (SHA + comment) automatically.
 jobs:
   build:
-
+    # A manual run with an input builds that version, and a tag builds the version
+    # that it names (see "Determine Cassandra version"). Everything else builds
+    # every published version, because each can break separately. A release is
+    # always a single build, so the job outputs below are that build's.
+    name: build (${{ matrix.version || github.ref_name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(inputs.cassandra_version && format('[{0}]', toJSON(inputs.cassandra_version)) || github.ref_type == 'tag' && '[""]' || '["5", "4"]') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -90,7 +98,7 @@ jobs:
       # release of that major (4 -> 4.1, 5 -> 5.0):
       #   - tag push (v4.0.2)         -> the tag's major (4)
       #   - manual run with an input  -> that input
-      #   - branch push / PR          -> LATEST_VERSION (build the newest)
+      #   - branch push / PR          -> every version, one per matrix job
       # A release (IS_RELEASE) always takes the version from its tag, so the git
       # tag is the single source of truth for a release's version. The manual
       # input only applies to build-only runs. The tag's minor and patch numbers
@@ -105,18 +113,18 @@ jobs:
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ github.event.inputs.cassandra_version }}
+          MATRIX_VERSION: ${{ matrix.version }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "$IS_RELEASE" != "true" ] && [ -n "$INPUT_VERSION" ]; then
-            label="$INPUT_VERSION"
+          if [ "$IS_RELEASE" != "true" ] && [ -n "$MATRIX_VERSION" ]; then
+            label="$MATRIX_VERSION"
           elif [ "$REF_TYPE" = "tag" ]; then
             ver="${REF_NAME#v}"          # v4.0.2 -> 4.0.2
             label="${ver%%.*}"           # 4.0.2  -> 4
           else
-            label="$LATEST_VERSION"
+            label=""
           fi
           # Validate: a bare major (guards the cassandra:<version> base image ref and the
           # published tag against bad input / injection).
@@ -207,8 +215,8 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=cassandra-${{ steps.casver.outputs.label }}
+          cache-to: type=gha,mode=max,scope=cassandra-${{ steps.casver.outputs.label }}
 
 
       # Sign the resulting Docker image digest (releases only).

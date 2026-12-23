@@ -114,7 +114,8 @@ the result, and fails unless every table has the number of rows in [`counts.txt`
 Releases are tag-driven, and there are no per-version branches. Pushing a tag `vMAJOR.x.y` builds
 and publishes that Cassandra major version, where `x.y` counts sakiladb's own revisions: `v4.0.2`
 publishes `:4`. To add a new newest version, first bump `LATEST_VERSION` in
-[`docker-publish.yml`](.github/workflows/docker-publish.yml), which decides the `latest` tag.
+[`docker-publish.yml`](.github/workflows/docker-publish.yml), which decides the `latest` tag, and add
+the version to the build matrix there.
 
 ## License
 
